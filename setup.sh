@@ -156,6 +156,11 @@ function setup_from_source() {
 
   setup_zig_if_needed
 
+  # bundled deps are extracted inside the neovim repository. ghostty reads
+  # `git tag --points-at HEAD` for its version and panics on neovim's tags.
+  # https://github.com/neovim/neovim/issues/43362
+  export GIT_CEILING_DIRECTORIES="${REPOS_DIR}/neovim/.deps"
+
   echo "Running build..."
   make distclean
   make CMAKE_BUILD_TYPE=Release CMAKE_INSTALL_PREFIX="${INSTALLATION_DIR}" cmake
