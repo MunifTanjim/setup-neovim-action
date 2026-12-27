@@ -9,21 +9,35 @@ declare -r ARCHIVES_DIR="${ROOT_DIR}/.neovim-cache/archives"
 declare -r REPOS_DIR="${ROOT_DIR}/.neovim-cache/repos"
 declare -r INSTALLATION_DIR="${ROOT_DIR}/neovim"
 
-declare platform=""
-case "${RUNNER_OS}" in
-  Linux)
-    platform="linux64"
+declare -r TOOLS_DIR="${ROOT_DIR}/.neovim-cache/tools"
+
+# candidate archive names, newest naming scheme first
+declare -a prebuilt_package_names=()
+# zig target name, used for source builds
+declare zig_platform=""
+case "${RUNNER_OS}-${RUNNER_ARCH}" in
+  Linux-X64)
+    prebuilt_package_names=("nvim-linux-x86_64.tar.gz" "nvim-linux64.tar.gz")
+    zig_platform="x86_64-linux"
     ;;
-  macOS)
-    platform="macos"
+  Linux-ARM64)
+    prebuilt_package_names=("nvim-linux-arm64.tar.gz")
+    zig_platform="aarch64-linux"
+    ;;
+  macOS-X64)
+    prebuilt_package_names=("nvim-macos-x86_64.tar.gz" "nvim-macos.tar.gz")
+    zig_platform="x86_64-macos"
+    ;;
+  macOS-ARM64)
+    prebuilt_package_names=("nvim-macos-arm64.tar.gz" "nvim-macos.tar.gz")
+    zig_platform="aarch64-macos"
     ;;
   *)
     echo "Unsupported platform: ${RUNNER_OS} ${RUNNER_ARCH}" >&2
     exit 1;
 esac
 
-declare -r prebuilt_package_url="https://github.com/neovim/neovim/releases/download/${tag}/nvim-${platform}.tar.gz"
-declare -r prebuilt_package_filename=$(basename "${prebuilt_package_url}")
+declare -r prebuilt_package_base_url="https://github.com/neovim/neovim/releases/download/${tag}"
 
 declare -r repo_url="https://github.com/neovim/neovim"
 
@@ -74,6 +88,48 @@ function get_latest_reposiotry() {
   popd >/dev/null
 }
 
+# bundled libghostty-vt needs zig, expects cwd to be the neovim repository
+function setup_zig_if_needed() {
+  if ! grep -qs "GHOSTTY" cmake.deps/deps.txt; then
+    return
+  fi
+
+  local -r zig_version="$(sed -n 's/.*\.minimum_zig_version *= *"\([^"]*\)".*/\1/p' build.zig.zon 2>/dev/null)"
+  if [[ -z "${zig_version}" ]]; then
+    echo "Failed to detect required zig version!" >&2
+    exit 1
+  fi
+
+  if command_exists zig && [[ "$(zig version)" = "${zig_version}" ]]; then
+    echo "Using zig ${zig_version}"
+    return
+  fi
+
+  local -r zig_dir="${TOOLS_DIR}/zig-${zig_version}"
+  if [[ ! -x "${zig_dir}/zig" ]]; then
+    echo "Installing zig ${zig_version}..."
+
+    local -r index_url="https://ziglang.org/download/index.json"
+    local -r release="$(curl -fsSL "${index_url}" | jq -r --arg v "${zig_version}" --arg p "${zig_platform}" '.[$v][$p] | "\(.tarball) \(.shasum)"')"
+    local -r tarball_url="${release% *}"
+    local -r shasum="${release#* }"
+    if [[ -z "${tarball_url}" || "${tarball_url}" = "null" ]]; then
+      echo "zig ${zig_version} not available for ${zig_platform}!" >&2
+      exit 1
+    fi
+
+    local -r archive="${TOOLS_DIR}/$(basename "${tarball_url}")"
+    mkdir -p "${zig_dir}"
+    curl -fsSL --output "${archive}" "${tarball_url}"
+    echo "${shasum}  ${archive}" | shasum -a 256 -c -
+    tar --strip-components=1 -xJf "${archive}" -C "${zig_dir}"
+    rm -f "${archive}"
+  fi
+
+  export PATH="${zig_dir}:${PATH}"
+  echo "Using zig $(zig version)"
+}
+
 function setup_from_source() {
   get_latest_reposiotry "${repo_url}" "${REPOS_DIR}/neovim"
   pushd "${REPOS_DIR}/neovim" >/dev/null
@@ -98,6 +154,8 @@ function setup_from_source() {
     setup_apt_packages ninja-build gettext libtool libtool-bin autoconf automake cmake g++ pkg-config unzip curl
   fi
 
+  setup_zig_if_needed
+
   echo "Running build..."
   make distclean
   make CMAKE_BUILD_TYPE=Release CMAKE_INSTALL_PREFIX="${INSTALLATION_DIR}" cmake
@@ -110,16 +168,28 @@ function setup_from_source() {
 }
 
 function is_prebuilt_package_available() {
-  local status_code="$(curl -sL --head --write-out "%{http_code}" --output /dev/null "${prebuilt_package_url}")"
+  local status_code="$(curl -sL --head --write-out "%{http_code}" --output /dev/null "${1}")"
   test "${status_code}" = "200"
 }
 
+# prints the first available prebuilt package name
+function find_prebuilt_package_name() {
+  local name
+  for name in "${prebuilt_package_names[@]}"; do
+    if is_prebuilt_package_available "${prebuilt_package_base_url}/${name}"; then
+      echo "${name}"
+      return
+    fi
+  done
+}
+
 function setup_prebuilt_package() {
-  if is_prebuilt_package_available; then
+  local -r prebuilt_package_filename="$(find_prebuilt_package_name)"
+  if [[ -n "${prebuilt_package_filename}" ]]; then
     mkdir -p "${ARCHIVES_DIR}"
 
-    echo "Downloading archive..."
-    curl --progress-bar --continue-at - --output "${ARCHIVES_DIR}/${prebuilt_package_filename}" -L "${prebuilt_package_url}"
+    echo "Downloading archive: ${prebuilt_package_filename}"
+    curl --progress-bar --continue-at - --output "${ARCHIVES_DIR}/${prebuilt_package_filename}" -L "${prebuilt_package_base_url}/${prebuilt_package_filename}"
 
     echo "Extracting archive..."
     tar --strip-components=1 -xzf "${ARCHIVES_DIR}/${prebuilt_package_filename}" -C "${INSTALLATION_DIR}"
